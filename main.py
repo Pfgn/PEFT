@@ -52,6 +52,10 @@ def main(args):
 
     trainer = Trainer(cfg)
     
+    if cfg.aletheia_probe_only:
+        print("Aletheia probe-only mode enabled: skip training and evaluation.")
+        return
+
     if cfg.model_dir is not None:
         trainer.load_model(cfg.model_dir)
     

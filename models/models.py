@@ -42,13 +42,13 @@ class ZeroShotCLIP(nn.Module):
 
 
 class PeftModelFromCLIP(nn.Module):
-    def __init__(self, cfg, clip_model, num_classes):
+    def __init__(self, cfg, clip_model, num_classes, selected_layers=None):
         super().__init__()
 
         if cfg.backbone.startswith("CLIP-ViT"):
             self.text_encoder = CLIP_Text(clip_model)
             self.image_encoder = Peft_ViT(clip_model.visual, cfg=cfg)
-            self.tuner = ViT_Tuner(cfg, clip_model.visual, num_classes)
+            self.tuner = ViT_Tuner(cfg, clip_model.visual, num_classes, selected_layers)
         elif cfg.backbone.startswith("CLIP-RN"):
             self.text_encoder = CLIP_Text(clip_model)
             self.image_encoder = Peft_RN(clip_model.visual)
@@ -74,12 +74,12 @@ class PeftModelFromCLIP(nn.Module):
 
 
 class PeftModelFromViT(nn.Module):
-    def __init__(self, cfg, vit_model, num_classes):
+    def __init__(self, cfg, vit_model, num_classes, selected_layers=None):
         super().__init__()
 
         if cfg.backbone.startswith("IN21K-ViT"):
             self.image_encoder = Peft_ViT(vit_model, cfg=cfg)
-            self.tuner = ViT_Tuner(cfg, vit_model, num_classes)
+            self.tuner = ViT_Tuner(cfg, vit_model, num_classes, selected_layers)
         
         feat_dim = self.image_encoder.out_dim
         dtype = self.image_encoder.dtype

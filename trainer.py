@@ -26,6 +26,7 @@ from utils.samplers import DownSampler
 from utils.losses import *
 from utils.evaluator import Evaluator
 from utils.templates import ZEROSHOT_TEMPLATES
+from utils.experiment_tracker import create_tracker_from_config
 
 
 def load_clip_to_cpu(backbone_name, prec):
@@ -79,6 +80,7 @@ class Trainer:
             self.device = torch.device("cuda:{}".format(cfg.gpu))
 
         self.cfg = cfg
+        self.tracker = create_tracker_from_config(cfg)
         self.build_data_loader()
         self.build_model()
         self.evaluator = Evaluator(cfg, self.many_idxs, self.med_idxs, self.few_idxs)
@@ -194,6 +196,50 @@ class Trainer:
         print("Total training points:", sum(self.cls_num_list))
         # print(self.cls_num_list)
 
+    def _save_aletheia_probe_outputs(self, layer_scores, selected_layers, total_layers, top_pct):
+        """Persist Aletheia layer-selection artifacts for offline analysis."""
+        if layer_scores is None or selected_layers is None or total_layers is None:
+            return
+
+        os.makedirs(self.cfg.output_dir, exist_ok=True)
+
+        # 1) Detailed per-layer CSV
+        csv_path = os.path.join(self.cfg.output_dir, "aletheia_layer_scores.csv")
+        ranked = sorted(layer_scores.items(), key=lambda x: x[1], reverse=True)
+        rank_map = {idx: rank + 1 for rank, (idx, _) in enumerate(ranked)}
+        selected_set = set(selected_layers)
+        with open(csv_path, "w", encoding="utf-8") as f:
+            f.write("layer_idx,score,rank,selected,depth_ratio\n")
+            denom = max(1, total_layers - 1)
+            for layer_idx in range(total_layers):
+                score = float(layer_scores.get(layer_idx, 0.0))
+                rank = rank_map.get(layer_idx, total_layers)
+                selected = 1 if layer_idx in selected_set else 0
+                depth_ratio = layer_idx / denom
+                f.write(f"{layer_idx},{score:.8f},{rank},{selected},{depth_ratio:.6f}\n")
+
+        # 2) Summary JSON
+        json_path = os.path.join(self.cfg.output_dir, "aletheia_probe_summary.json")
+        selected_ratio = len(selected_layers) / max(1, total_layers)
+        summary = {
+            "backbone": self.cfg.backbone,
+            "dataset": self.cfg.dataset,
+            "loss_type": self.cfg.loss_type,
+            "top_pct": top_pct,
+            "total_layers": total_layers,
+            "selected_layers": selected_layers,
+            "selected_count": len(selected_layers),
+            "selected_ratio": selected_ratio,
+            "probe_batches": self.cfg.aletheia_probe_batches,
+            "chunk_size": self.cfg.aletheia_chunk_size,
+            "layer_scores": {str(k): float(v) for k, v in sorted(layer_scores.items())},
+        }
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
+
+        print(f"Aletheia probe outputs saved to: {csv_path}")
+        print(f"Aletheia probe summary saved to: {json_path}")
+
     def build_model(self):
         cfg = self.cfg
         classnames = self.classnames
@@ -204,8 +250,78 @@ class Trainer:
                 raise NotImplementedError("Current QLoRA integration only supports ViT backbones.")
             if cfg.full_tuning or cfg.bias_tuning or cfg.ln_tuning or cfg.mask:
                 raise ValueError("qlora=True is incompatible with full/bias/ln/mask tuning.")
-            if not (cfg.lora or cfg.lora_mlp or cfg.adapter or cfg.adaptformer or cfg.vpt_shallow or cfg.vpt_deep):
+            if not (cfg.lora or cfg.lora_mlp or cfg.adapter or cfg.adaptformer or cfg.vpt_shallow or cfg.vpt_deep or cfg.adalora or cfg.vblora or cfg.unilora or cfg.vera or cfg.abba or cfg.fourierft):
                 print("Warning: qlora=True but no PEFT tuner is enabled. Training will only update the classifier head.")
+
+
+        # Aletheia specific configurations - 用于自适应层选择
+        use_aletheia = cfg.aletheia
+        aletheia_top_pct = cfg.aletheia_top_pct
+        aletheia_probe_batches = cfg.aletheia_probe_batches
+        aletheia_chunk_size = cfg.aletheia_chunk_size
+
+        selected_layers = None
+        layer_scores = None
+        total_layers = None
+        if use_aletheia:
+            print("=== Aletheia layer selection started ===", flush=True)
+            clip_model = load_clip_to_cpu(cfg.backbone, cfg.prec)
+            n_layers = len(clip_model.visual.transformer.resblocks)
+            total_layers = n_layers
+            self.model = ZeroShotCLIP(clip_model)
+            self.model.to(self.device)
+            self.tuner = None
+            self.head = None
+
+            template = "a photo of a {}."
+            prompts = self.get_tokenized_prompts(classnames, template)
+            self.model.init_text_features(prompts)
+
+             # 考虑冻结层数
+            freeze_layers = getattr(cfg, 'freeze_layers', 0)
+            partial = cfg.partial
+            if partial is None:
+                _start, _end = freeze_layers, n_layers
+            elif isinstance(partial, int):
+                _start, _end = max(freeze_layers, n_layers - partial), n_layers
+            elif isinstance(partial, list):
+                _start, _end = max(freeze_layers, partial[0]), partial[1]
+
+            selected_layers = list(range(_start, _end))
+
+            from aletheia.probe_vit import vit_gradient_probe
+            from aletheia.selection import select_layers
+            layer_scores = vit_gradient_probe(
+                model=self.model,
+                train_loader=self.train_init_loader,
+                num_layers=n_layers,
+                probe_batches=aletheia_probe_batches,
+                chunk_size=aletheia_chunk_size,
+                device=self.device,
+                seed=42,
+                cls_num_list=self.cls_num_list,
+            )
+            
+            print(f"Layer scores: {layer_scores}")
+            selected_layers = select_layers(layer_scores, top_pct=aletheia_top_pct)
+            print(f"Aletheia selected layers: {selected_layers} (out of {n_layers} layers)")
+
+        # Store probe artifacts for optional probe-only mode and post analysis
+        self.aletheia_layer_scores = layer_scores
+        self.aletheia_selected_layers = selected_layers
+        self.aletheia_total_layers = total_layers
+
+        if cfg.aletheia_probe_only:
+            if not use_aletheia:
+                raise ValueError("aletheia_probe_only=True requires aletheia=True")
+            self._save_aletheia_probe_outputs(
+                layer_scores=layer_scores,
+                selected_layers=selected_layers,
+                total_layers=total_layers,
+                top_pct=aletheia_top_pct,
+            )
+            print("Aletheia probe-only mode finished. Skip model build and training.")
+            return
 
         print("Building model")
         if cfg.zero_shot:
@@ -224,7 +340,7 @@ class Trainer:
         elif cfg.backbone.startswith("CLIP"):
             print(f"Loading CLIP (backbone: {cfg.backbone})")
             clip_model = load_clip_to_cpu(cfg.backbone, cfg.prec)
-            self.model = PeftModelFromCLIP(cfg, clip_model, num_classes)
+            self.model = PeftModelFromCLIP(cfg, clip_model, num_classes, selected_layers)
             self.model.to(self.device)
             self.tuner = self.model.tuner
             self.head = self.model.head
@@ -232,10 +348,13 @@ class Trainer:
         elif cfg.backbone.startswith("IN21K-ViT"):
             print(f"Loading ViT (backbone: {cfg.backbone})")
             vit_model = load_vit_to_cpu(cfg.backbone, cfg.prec)
-            self.model = PeftModelFromViT(cfg, vit_model, num_classes)
+            self.model = PeftModelFromViT(cfg, vit_model, num_classes, selected_layers)
             self.model.to(self.device)
             self.tuner = self.model.tuner
             self.head = self.model.head
+
+        if self.tracker is not None:
+            self.tracker.record_runtime_peft(tuner=getattr(self, "tuner", None), cfg=cfg)
 
         if not (cfg.zero_shot or cfg.test_train or cfg.test_only):
             self.build_optimizer()
@@ -279,6 +398,8 @@ class Trainer:
         print(f"Total params: {total_params}")
         print(f"Tuned params: {tuned_params}")
         print(f"Head params: {head_params}")
+        if self.tracker is not None:
+            self.tracker.record_params(total_params, tuned_params, head_params)
         # for name, param in self.tuner.named_parameters():
         #     print(name, param.numel())
 
@@ -288,6 +409,138 @@ class Trainer:
                                       lr=cfg.lr, weight_decay=cfg.weight_decay, momentum=cfg.momentum)
         self.sched = torch.optim.lr_scheduler.CosineAnnealingLR(self.optim, cfg.num_epochs)
         self.scaler = GradScaler() if cfg.prec == "amp" else None
+
+    def _iter_adalora_modules(self):
+        if self.tuner is None:
+            return
+        for attr in ["adalora_list", "adalora_mlp_list"]:
+            module_list = getattr(self.tuner, attr, None)
+            if module_list is None:
+                continue
+            for entry in module_list:
+                if isinstance(entry, nn.ModuleDict):
+                    for module in entry.values():
+                        if module is not None and hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "lora_E"):
+                            yield module
+
+    def _init_adalora_scheduler(self, total_steps):
+        self._adalora_enabled = bool(getattr(self.cfg, "adalora", False))
+        self._adalora_modules = list(self._iter_adalora_modules()) if self._adalora_enabled else []
+        self._adalora_enabled = self._adalora_enabled and len(self._adalora_modules) > 0
+
+        if not self._adalora_enabled:
+            self._adalora_exp_avg_ipt = {}
+            self._adalora_exp_avg_unc = {}
+            self._adalora_init_budget = 0
+            self._adalora_target_budget = 0
+            self._adalora_total_steps = 0
+            return
+
+        self._adalora_exp_avg_ipt = {}
+        self._adalora_exp_avg_unc = {}
+        self._adalora_total_steps = max(1, int(total_steps))
+        self._adalora_init_budget = int(sum(m.lora_E.shape[0] for m in self._adalora_modules))
+        target_r = int(getattr(self.cfg, "adalora_target_r", 8))
+        self._adalora_target_budget = int(target_r * len(self._adalora_modules))
+
+    def _adalora_budget_schedule(self, step):
+        tinit = int(getattr(self.cfg, "adalora_tinit", 0))
+        tfinal = int(getattr(self.cfg, "adalora_tfinal", 0))
+        delta_t = max(1, int(getattr(self.cfg, "adalora_deltaT", 1)))
+        total_step = self._adalora_total_steps
+
+        if step <= tinit:
+            return self._adalora_init_budget, False
+        if step > total_step - tfinal:
+            return self._adalora_target_budget, True
+
+        den = max(1, total_step - tfinal - tinit)
+        mul_coeff = 1 - (step - tinit) / den
+        budget = int((self._adalora_init_budget - self._adalora_target_budget) * (mul_coeff ** 3) + self._adalora_target_budget)
+        return budget, (step % delta_t == 0)
+
+    def _adalora_orth_reg(self):
+        if not getattr(self, "_adalora_enabled", False):
+            return None
+        weight = float(getattr(self.cfg, "adalora_orth_reg_weight", 0.0))
+        if weight <= 0:
+            return None
+
+        reg = None
+        for module in self._adalora_modules:
+            A = module.lora_A
+            B = module.lora_B
+            r = A.shape[0]
+            if r == 0:
+                continue
+            eye = torch.eye(r, device=A.device, dtype=A.dtype)
+            aat = A @ A.transpose(0, 1)
+            btb = B.transpose(0, 1) @ B
+            term = (aat - eye).pow(2).mean() + (btb - eye).pow(2).mean()
+            reg = term if reg is None else reg + term
+
+        if reg is None:
+            return None
+        return reg * weight
+
+    def _adalora_update_and_allocate(self, step):
+        if not getattr(self, "_adalora_enabled", False):
+            return
+
+        beta1 = float(getattr(self.cfg, "adalora_beta1", 0.85))
+        beta2 = float(getattr(self.cfg, "adalora_beta2", 0.85))
+        all_scores = []
+        score_map = {}
+
+        for idx, module in enumerate(self._adalora_modules):
+            grad_A = module.lora_A.grad
+            grad_B = module.lora_B.grad
+            grad_E = module.lora_E.grad
+            if grad_A is None or grad_B is None or grad_E is None:
+                continue
+
+            imp_a = (module.lora_A * grad_A).abs().mean(dim=1)
+            imp_b = (module.lora_B * grad_B).abs().mean(dim=0)
+            imp_e = (module.lora_E * grad_E).abs().view(-1)
+            imp = imp_e + imp_a + imp_b
+
+            exp_avg = self._adalora_exp_avg_ipt.get(idx, torch.zeros_like(imp))
+            exp_unc = self._adalora_exp_avg_unc.get(idx, torch.zeros_like(imp))
+            exp_avg = beta1 * exp_avg + (1 - beta1) * imp
+            exp_unc = beta2 * exp_unc + (1 - beta2) * (imp - exp_avg).abs()
+            self._adalora_exp_avg_ipt[idx] = exp_avg.detach()
+            self._adalora_exp_avg_unc[idx] = exp_unc.detach()
+
+            score = (exp_avg * exp_unc).detach()
+            score_map[idx] = score
+            all_scores.append(score.view(-1))
+
+        if len(all_scores) == 0:
+            return
+
+        budget, should_mask = self._adalora_budget_schedule(step)
+        if not should_mask:
+            return
+
+        flat = torch.cat(all_scores, dim=0)
+        total = flat.numel()
+        keep = max(0, min(int(budget), total))
+
+        if keep <= 0:
+            threshold = torch.inf
+        elif keep >= total:
+            threshold = -torch.inf
+        else:
+            threshold = torch.topk(flat, k=keep, largest=True).values[-1]
+
+        with torch.no_grad():
+            for idx, module in enumerate(self._adalora_modules):
+                score = score_map.get(idx, None)
+                if score is None:
+                    continue
+                mask = score >= threshold
+                module.lora_E.data = module.lora_E.data * mask.view(-1, 1).to(module.lora_E.dtype)
+                module.ranknum.data.fill_(float(mask.sum().item()))
 
     def build_criterion(self):
         cfg = self.cfg
@@ -426,6 +679,10 @@ class Trainer:
 
     def train(self):
         cfg = self.cfg
+        tracker = self.tracker
+        if tracker is not None:
+            tracker.reset_peak_memory()
+            tracker.start_timer()
 
         # Initialize summary writer
         writer_dir = os.path.join(cfg.output_dir, "tensorboard")
@@ -444,6 +701,13 @@ class Trainer:
         time_start = time.time()
 
         num_epochs = cfg.num_epochs
+        use_adalora_train = bool(getattr(cfg, "adalora", False))
+        if use_adalora_train:
+            num_updates_per_epoch = (len(self.train_loader) + self.accum_step - 1) // self.accum_step
+            total_update_steps = max(1, num_epochs * num_updates_per_epoch)
+            self._init_adalora_scheduler(total_update_steps)
+            optimizer_step_idx = 0
+
         for epoch_idx in range(num_epochs):
             self.tuner.train()
             end = time.time()
@@ -461,19 +725,33 @@ class Trainer:
                     with autocast():
                         output = self.model(image)
                         loss = self.criterion(output, label)
+                        if use_adalora_train:
+                            adalora_reg = self._adalora_orth_reg()
+                            if adalora_reg is not None:
+                                loss = loss + adalora_reg
                         loss_micro = loss / self.accum_step
                         self.scaler.scale(loss_micro).backward()
                     if ((batch_idx + 1) % self.accum_step == 0) or (batch_idx + 1 == num_batches):
                         self.scaler.step(self.optim)
                         self.scaler.update()
+                        if use_adalora_train:
+                            self._adalora_update_and_allocate(optimizer_step_idx)
+                            optimizer_step_idx += 1
                         self.optim.zero_grad()
                 else:
                     output = self.model(image)
                     loss = self.criterion(output, label)
+                    if use_adalora_train:
+                        adalora_reg = self._adalora_orth_reg()
+                        if adalora_reg is not None:
+                            loss = loss + adalora_reg
                     loss_micro = loss / self.accum_step
                     loss_micro.backward()
                     if ((batch_idx + 1) % self.accum_step == 0) or (batch_idx + 1 == num_batches):
                         self.optim.step()
+                        if use_adalora_train:
+                            self._adalora_update_and_allocate(optimizer_step_idx)
+                            optimizer_step_idx += 1
                         self.optim.zero_grad()
 
                 with torch.no_grad():
@@ -542,6 +820,10 @@ class Trainer:
         elapsed = round(time.time() - time_start)
         elapsed = str(datetime.timedelta(seconds=elapsed))
         print(f"Time elapsed: {elapsed}")
+        if tracker is not None:
+            train_time = tracker.stop_timer()
+            tracker.record_memory("train")
+            tracker.record_train_metrics(train_time, accuracy=acc_meter.avg)
 
         # save model
         self.save_model(cfg.output_dir)
@@ -553,6 +835,11 @@ class Trainer:
 
     @torch.no_grad()
     def test(self, mode="test"):
+        tracker = self.tracker
+        if tracker is not None and mode == "test":
+            tracker.reset_peak_memory()
+            tracker.start_timer()
+
         if self.tuner is not None:
             self.tuner.eval()
         if self.head is not None:
@@ -595,6 +882,19 @@ class Trainer:
             tag = f"test/{k}"
             if self._writer is not None:
                 self._writer.add_scalar(tag, v)
+
+        if tracker is not None and mode == "test":
+            test_time = tracker.stop_timer()
+            tracker.record_memory("test")
+            tracker.record_test_metrics(
+                test_time,
+                accuracy=results.get("accuracy", None),
+                many_acc=results.get("many_acc", None),
+                med_acc=results.get("med_acc", None),
+                few_acc=results.get("few_acc", None),
+                macro_f1=results.get("macro_f1", None),
+            )
+            tracker.save()
 
         return list(results.values())[0]
 
